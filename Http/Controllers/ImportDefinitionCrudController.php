@@ -260,27 +260,26 @@ class ImportDefinitionCrudController extends BackpackCustomCrudController
     public function generateProductColumns($importType): array
     {
         $dbColumns = $this->getDBColumns($importType);
-        $columns = [
-            [
-                'name' => 'parent_id',
-                'type' => 'bigint',
-                'is_required' => false,
-            ],
-        ];
-        $columns = [...$columns, ...$dbColumns];
 
-        return $columns;
+        array_unshift($dbColumns, [
+            'name' => 'parent_id',
+            'type' => 'bigint',
+            'is_required' => false,
+        ]);
+
+        return $dbColumns;
     }
 
     public function getDBColumns($importType): array
     {
         $model = "\Amplify\System\Backend\Models\\$importType";
         $ignoreId = false;
+        $instance = app($model);
         if ($importType === 'CategoryProduct') {
             $ignoreId = true;
         }
 
-        $allColumns = array_values(getColumnListing((new $model)->getTable(), true, [], $ignoreId));
+        $allColumns = array_values(getColumnListing($instance->getTable(), true, [], $ignoreId));
 
         /* For attributes table, rename name and slug field */
         if ($importType === 'Attribute') {
@@ -296,7 +295,54 @@ class ImportDefinitionCrudController extends BackpackCustomCrudController
             }
         }
 
-        return $allColumns;
+        $mutators = $this->getModelMutators($instance);
+
+        return array_merge($allColumns, $mutators);
+    }
+
+    public function getModelMutators($model): array
+    {
+        $reflection = new \ReflectionClass($model);
+        $mutators = [];
+
+        foreach ($reflection->getMethods() as $method) {
+            $methodName = $method->getName();
+
+            // Legacy: setNameAttribute()
+            if (
+                str_starts_with($methodName, 'set') &&
+                str_ends_with($methodName, 'Attribute')
+            ) {
+                $attribute = lcfirst(substr($methodName, 3, -9));
+
+                if ($model->hasSetMutator($attribute)) {
+                    $mutators[] = $attribute;
+                }
+            }
+
+            // Modern: protected function name(): Attribute
+            $returnType = $method->getReturnType();
+
+            if (
+                $returnType instanceof \ReflectionNamedType &&
+                is_a($returnType->getName(), \Attribute::class, true) &&
+                $model->hasAttributeSetMutator($methodName)
+            ) {
+                $mutators[] = $methodName;
+            }
+        }
+
+        return collect($mutators)
+            ->filter(function ($item) {
+                return !empty($item) && !in_array($item, ['classCastable', 'enumCastable']);
+            })->unique()
+            ->map(function ($mutator) {
+                return [
+                    'name' => \Str::snake($mutator),
+                    'type' => 'varchar(255)',
+                    'is_required' => false,
+                ];
+            })->toArray();
     }
 
     /**
