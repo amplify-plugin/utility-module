@@ -16,9 +16,11 @@ use Backpack\CRUD\app\Http\Controllers\Operations\UpdateOperation;
 use Backpack\CRUD\app\Library\CrudPanel\CrudPanel;
 use Backpack\CRUD\app\Library\CrudPanel\CrudPanelFacade as CRUD;
 use Carbon\Carbon;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Response;
 use Illuminate\Support\Str;
+use RuntimeException;
 
 /**
  * Class ImportJobCrudController
@@ -171,11 +173,12 @@ class ImportJobCrudController extends BackpackCustomCrudController
     }
 
     /**
-     * Save the specified resource in the database.
+     * Save the import job, then queue it.
      *
-     * @return RedirectResponse
+     * Backpack's store returns a JsonResponse for this AJAX form, or a redirect otherwise.
+     * The saved model is on the CRUD entry, not on that response.
      */
-    public function store(ImportJobRequest $request)
+    public function store(ImportJobRequest $request): JsonResponse|RedirectResponse
     {
         $delay = 0;
         if (! empty($request->schedule_time)) {
@@ -186,40 +189,53 @@ class ImportJobCrudController extends BackpackCustomCrudController
             $delay = Carbon::now()->diffInSeconds($request->schedule_time);
         }
 
-        // your additional operations before save here
         $response = $this->traitStore($request);
 
-        if ($response['data']->row_count > $response['data']->chunk_size) {
-            $filePath = explode('/', $response['data']->file_path);
+        $this->dispatchParentImportJob($this->savedImportJob(), $request, $delay);
+
+        return $response;
+    }
+
+    private function savedImportJob(): ImportJob
+    {
+        $importJob = $this->crud->entry;
+
+        if (! $importJob instanceof ImportJob) {
+            throw new RuntimeException('Import job was saved but the created entry is missing.');
+        }
+
+        return $importJob;
+    }
+
+    private function dispatchParentImportJob(ImportJob $importJob, ImportJobRequest $request, int|float $delay): void
+    {
+        if ((int) $importJob->row_count > (int) $importJob->chunk_size) {
+            $filePath = explode('/', (string) $importJob->file_path);
             $filePath[count($filePath) - 1] = Str::slug(removeExtension($filePath[count($filePath) - 1]));
             $fileDirectory = strtolower(implode('/', $filePath));
-            $fileExt = getFileExtension($response['data']->file_path);
+            $fileExt = getFileExtension($importJob->file_path);
             $getAllFilesFromDirectory = getFilesFromStorage($fileDirectory, $fileExt);
 
             foreach ($getAllFilesFromDirectory as $file) {
-                $data = [
-                    'import_job_id' => $response['data']->id,
-                    'import_definition_id' => $response['data']->import_definition_id,
-                    'user_id' => $response['data']->user_id,
-                    'locale' => $response['data']->locale,
+                ParentImportJob::dispatch([
+                    'import_job_id' => $importJob->id,
+                    'import_definition_id' => $importJob->import_definition_id,
+                    'user_id' => $importJob->user_id,
+                    'locale' => $importJob->locale,
                     'file_path' => $file,
-                ];
-
-                // Dispatch the job to the queue with data and delay
-                ParentImportJob::dispatch($data)->delay($delay);
+                ])->delay($delay);
             }
-        } else {
-            $request->merge([
-                'import_job_id' => $response['data']->id,
-                'user_id' => $response['data']->user_id,
-                'locale' => $response['data']->locale,
-            ]);
 
-            // Dispatch the job to the queue with data and delay
-            ParentImportJob::dispatch($request->all())->delay($delay);
+            return;
         }
 
-        return $response;
+        $request->merge([
+            'import_job_id' => $importJob->id,
+            'user_id' => $importJob->user_id,
+            'locale' => $importJob->locale,
+        ]);
+
+        ParentImportJob::dispatch($request->all())->delay($delay);
     }
 
     /**
