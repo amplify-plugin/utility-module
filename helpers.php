@@ -37,7 +37,7 @@ if (! function_exists('getColumnListing')) {
 if (! function_exists('getAllAttributes')) {
     function getAllAttributes(): array
     {
-        $attributes = Attribute::query()->get(['name']);
+        $attributes = \Amplify\System\Backend\Models\Attribute::query()->get(['name']);
 
         return collect($attributes)
             ->map(function ($attribute) {
